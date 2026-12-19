@@ -16,11 +16,7 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-var (
-	token      string
-	routername string
-	hardware   string
-)
+// GetToken 每次调用使用局部变量，避免并发读写包级全局变量引发竞态
 
 func createNonce() string {
 	typeVar := 0
@@ -78,11 +74,11 @@ func getrouterinfo(ip string) (bool, string, string, error) {
 	//提取routername
 	var routernameStr string
 	var hardwareStr string
-	if data["routername"] != nil {
-		routernameStr = data["routername"].(string)
+	if v, ok := data["routername"].(string); ok {
+		routernameStr = v
 	}
-	if data["hardware"] != nil {
-		hardwareStr = data["hardware"].(string)
+	if v, ok := data["hardware"].(string); ok {
+		hardwareStr = v
 	}
 	logrus.Debug("Router model: " + hardwareStr)
 	logrus.Debug("Router name: " + routernameStr)
@@ -165,19 +161,31 @@ func GetToken(password string, key string, ip string, skipCheck bool) (string, s
 		return "", "", "", fmt.Errorf("login connection error (router might be offline or restarting): %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	var result map[string]interface{}
-	json.Unmarshal(body, &result)
-	var code int
-	if result["code"] != nil {
-		code = int(result["code"].(float64))
-	} else {
-		logrus.Info("Router login request returned empty! Please check configuration")
+	if resp.StatusCode != http.StatusOK {
+		return "", "", "", fmt.Errorf("login request returned HTTP %d (router or proxy might be unavailable)", resp.StatusCode)
 	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", "", "", fmt.Errorf("failed to read login response body: %w", err)
+	}
+	var result map[string]interface{}
+	if err := json.Unmarshal(body, &result); err != nil || result == nil {
+		return "", "", "", fmt.Errorf("invalid JSON from router login (router or proxy might be restarting): %w", err)
+	}
+	codeFloat, hasCode := result["code"].(float64)
+	if !hasCode {
+		return "", "", "", fmt.Errorf("router login response missing 'code' field: %s", string(body))
+	}
+	code := int(codeFloat)
 
+	var token string
 	if code == 0 {
-		logrus.Debug("Current token: " + fmt.Sprint(result["token"]))
-		token = result["token"].(string)
+		tok, ok := result["token"].(string)
+		if !ok || tok == "" {
+			return "", "", "", fmt.Errorf("router login succeeded (code=0) but returned invalid token: %v", result["token"])
+		}
+		logrus.Debug("Current token: " + tok)
+		token = tok
 	} else {
 		// 🚨 100% 保留原有的 os.Exit 强制退出机制，防止密码配置错误导致被路由器拉黑封禁
 		logrus.Error("Login failed! Authentication rejected. Please check configuration.")

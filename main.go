@@ -52,8 +52,9 @@ var (
 )
 
 var (
+	stateMutex        sync.RWMutex
 	reconnectMutex    sync.Mutex
-	lastReconnectTime time.Time
+	lastReconnectTime map[int]time.Time
 )
 
 type Config struct {
@@ -88,6 +89,7 @@ func init() {
 	routerNames = make(map[int]string)
 	hardwares = make(map[int]string)
 	isLocals = make(map[int]bool)
+	lastReconnectTime = make(map[int]time.Time)
 	address = cfg.Address
 	skipCheck = cfg.SkipCheck
 	// go func() {
@@ -95,8 +97,52 @@ func init() {
 	// }()
 }
 func GetCpuPercent() float64 {
-	percent, _ := cpu.Percent(time.Second, false)
+	percent, err := cpu.Percent(time.Second, false)
+	if err != nil || len(percent) == 0 {
+		return 0
+	}
 	return percent[0] / 100
+}
+
+func isValidRouterNum(routernum int) bool {
+	return routernum >= 0 && routernum < len(dev)
+}
+
+func getRouterToken(routernum int) string {
+	stateMutex.RLock()
+	defer stateMutex.RUnlock()
+	return tokens[routernum]
+}
+
+func getRouterName(routernum int) string {
+	stateMutex.RLock()
+	defer stateMutex.RUnlock()
+	return routerNames[routernum]
+}
+
+func getRouterHardware(routernum int) string {
+	stateMutex.RLock()
+	defer stateMutex.RUnlock()
+	return hardwares[routernum]
+}
+
+func isRouterLocal(routernum int) bool {
+	stateMutex.RLock()
+	defer stateMutex.RUnlock()
+	return isLocals[routernum]
+}
+
+func extractAPICode(result map[string]interface{}) (int, bool) {
+	if result == nil {
+		return -1, false
+	}
+	switch v := result["code"].(type) {
+	case float64:
+		return int(v), true
+	case int:
+		return v, true
+	}
+	return -1, false
 }
 
 func getconfig(c *gin.Context) {
@@ -136,99 +182,114 @@ func getconfig(c *gin.Context) {
 	})
 }
 
+func refreshSingleToken(index int, d config.Dev) error {
+	token, routerName, hardware, err := login.GetToken(d.Password, d.Key, d.IP, skipCheck)
+	stateMutex.Lock()
+	defer stateMutex.Unlock()
+	if err != nil {
+		tokens[index] = ""
+		return err
+	}
+	tokens[index] = token
+	routerNames[index] = routerName
+	hardwares[index] = hardware
+	isLocals[index] = d.IsLocal
+	logrus.Debug(hardware)
+	return nil
+}
+
 func gettoken(dev []config.Dev) error {
 	var firstErr error
 	for i, d := range dev {
-		token, routerName, hardware, err := login.GetToken(d.Password, d.Key, d.IP, skipCheck)
-		if err != nil {
+		if err := refreshSingleToken(i, d); err != nil {
 			logrus.Warnf("获取路由器 %s 登录令牌失败（等待断网重连中）: %v", d.IP, err)
 			if firstErr == nil {
 				firstErr = err
 			}
-			tokens[i] = ""
 			continue
 		}
-		tokens[i] = token
-		routerNames[i] = routerName
-		hardwares[i] = hardware
-		isLocals[i] = d.IsLocal
-		logrus.Debug(hardwares[i])
 	}
 	return firstErr
 }
 
 func handleRouterAPI(routernum int, apipath string) (map[string]interface{}, error) {
+	if !isValidRouterNum(routernum) {
+		return nil, fmt.Errorf("router index out of range: %d", routernum)
+	}
 	ip := dev[routernum].IP
-	url := fmt.Sprintf("http://%s/cgi-bin/luci/;stok=%s/api/%s", ip, tokens[routernum], apipath)
+	tok := getRouterToken(routernum)
+	url := fmt.Sprintf("http://%s/cgi-bin/luci/;stok=%s/api/%s", ip, tok, apipath)
 
 	// 1. 设置严格的 5 秒超时保护，防止断网长期挂起
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Get(url)
 
 	var result map[string]interface{}
-	var code int
+	code := -1
+	hasCode := false
 
 	if err == nil {
 		defer resp.Body.Close()
-		body, _ := io.ReadAll(resp.Body)
-		json.Unmarshal(body, &result)
-		if result["code"] != nil {
-			code = int(result["code"].(float64))
+		body, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			err = fmt.Errorf("read router response failed: %w", readErr)
+		} else if unmarshalErr := json.Unmarshal(body, &result); unmarshalErr != nil || result == nil {
+			err = fmt.Errorf("invalid JSON from router (HTTP %d): %w", resp.StatusCode, unmarshalErr)
+		} else {
+			code, hasCode = extractAPICode(result)
+			if !hasCode {
+				err = fmt.Errorf("router response missing 'code' field (HTTP %d)", resp.StatusCode)
+			}
 		}
 	}
 
-	// 2. 检测到网络故障（err != nil）或会话失效（code == 1101 表示 stok 过期）时，触发静默自愈
-	if err != nil || code == 1101 {
-		// 重连冷却保护：限制 15 秒内只能真正发起 1 次重新登录，防止关机期间的高频尝试
+	// 2. 检测到网络故障（err != nil）、令牌为空或会话失效（code == 1101 表示 stok 过期）时，触发静默自愈
+	if err != nil || tok == "" || code == 1101 {
+		// 按单台路由器独立计时的 15 秒重连冷却保护，防止某台离线路由器阻塞其他在线路由器的重连
 		reconnectMutex.Lock()
 		now := time.Now()
 		shouldRetry := false
-		if now.Sub(lastReconnectTime) > 15*time.Second {
-			lastReconnectTime = now
+		if now.Sub(lastReconnectTime[routernum]) > 15*time.Second {
+			lastReconnectTime[routernum] = now
 			logrus.Warnf("检测到路由器 %s 连接断开或令牌失效 (code:%d, err:%v)，正在静默尝试登录重连并获取新 stok...", ip, code, err)
-			
-			// 尝试静默重新登录
-			_, _, _, loginErr := login.GetToken(dev[routernum].Password, dev[routernum].Key, ip, skipCheck)
-			if loginErr == nil {
-				logrus.Info("静默登录重连成功！重新同步全局 Token map")
-				gettoken(dev)
+
+			// 仅重连当前故障路由器，避免被其他离线路由器拖慢
+			if loginErr := refreshSingleToken(routernum, dev[routernum]); loginErr == nil {
+				logrus.Infof("路由器 %s 静默登录重连成功！已同步最新 Token", ip)
 				shouldRetry = true
 			} else {
-				logrus.Warnf("静默登录重连尝试失败（路由器依然离线中）: %v", loginErr)
+				logrus.Warnf("路由器 %s 静默登录重连尝试失败（依然离线中）: %v", ip, loginErr)
 			}
 		}
 		reconnectMutex.Unlock()
 
-		// 如果是因为网络连接本身报错，并且经历了上面的尝试仍然不通，就直接返回超时错误
-		if err != nil {
-			return nil, fmt.Errorf("xiaomi router offline or connection timeout: %w", err)
-		}
-
-		// 如果是因为 Token 失效（code == 1101），且刚才静默重连成功了，就自动使用最新 stok 进行【二次重发尝试】
-		if code == 1101 && shouldRetry {
-			retryUrl := fmt.Sprintf("http://%s/cgi-bin/luci/;stok=%s/api/%s", ip, tokens[routernum], apipath)
+		// 若本次或其它并发协程刚刚刷新出了有效新 Token，则针对 Token 失效/空 Token 进行无感二次重发
+		newTok := getRouterToken(routernum)
+		if (code == 1101 || tok == "") && (shouldRetry || (newTok != "" && newTok != tok)) {
+			retryUrl := fmt.Sprintf("http://%s/cgi-bin/luci/;stok=%s/api/%s", ip, newTok, apipath)
 			retryResp, retryErr := client.Get(retryUrl)
 			if retryErr == nil {
 				defer retryResp.Body.Close()
-				retryBody, _ := io.ReadAll(retryResp.Body)
+				retryBody, readErr := io.ReadAll(retryResp.Body)
 				var retryResult map[string]interface{}
-				json.Unmarshal(retryBody, &retryResult)
-				
-				var retryCode int
-				if retryResult["code"] != nil {
-					retryCode = int(retryResult["code"].(float64))
-				}
-				if retryCode == 0 {
-					logrus.Info("自动无感重试并获取数据成功！")
-					if isLocals[routernum] && apipath == "/misystem/status" {
-						cpuPercent := GetCpuPercent()
-						if cpu, ok := retryResult["cpu"].(map[string]interface{}); ok {
-							cpu["load"] = cpuPercent
+				if readErr == nil && json.Unmarshal(retryBody, &retryResult) == nil && retryResult != nil {
+					if retryCode, ok := extractAPICode(retryResult); ok && retryCode == 0 {
+						logrus.Info("自动无感重试并获取数据成功！")
+						if isRouterLocal(routernum) && apipath == "/misystem/status" {
+							cpuPercent := GetCpuPercent()
+							if cpuMap, ok := retryResult["cpu"].(map[string]interface{}); ok {
+								cpuMap["load"] = cpuPercent
+							}
 						}
+						return retryResult, nil
 					}
-					return retryResult, nil
 				}
 			}
+		}
+
+		// 如果是因为网络连接或非 JSON 响应本身报错，直接返回错误
+		if err != nil {
+			return nil, fmt.Errorf("xiaomi router offline or connection error: %w", err)
 		}
 	}
 
@@ -240,10 +301,10 @@ func handleRouterAPI(routernum int, apipath string) (map[string]interface{}, err
 		return nil, fmt.Errorf("xiaomi router api response failed with code: %d", code)
 	}
 
-	if isLocals[routernum] && apipath == "/misystem/status" {
+	if isRouterLocal(routernum) && apipath == "/misystem/status" {
 		cpuPercent := GetCpuPercent()
-		if cpu, ok := result["cpu"].(map[string]interface{}); ok {
-			cpu["load"] = cpuPercent
+		if cpuMap, ok := result["cpu"].(map[string]interface{}); ok {
+			cpuMap["load"] = cpuPercent
 		}
 	}
 	return result, nil
@@ -258,8 +319,12 @@ func main() {
 	}
 
 	r := gin.New()
+	r.Use(gin.Recovery())
 
-	c := cron.New()
+	c := cron.New(cron.WithChain(
+		cron.Recover(cron.DefaultLogger),
+		cron.SkipIfStillRunning(cron.DefaultLogger),
+	))
 
 	// 添加 CORS 中间件
 	r.Use(func(c *gin.Context) {
@@ -295,7 +360,7 @@ func main() {
 
 	r.GET("/routerapi/:routernum/api/*apipath", func(c *gin.Context) {
 		routernum, err := strconv.Atoi(c.Param("routernum"))
-		if err != nil {
+		if err != nil || !isValidRouterNum(routernum) {
 			c.JSON(http.StatusBadRequest, gin.H{"msg": "Parameter error"})
 			return
 		}
@@ -304,7 +369,7 @@ func main() {
 
 		switch apipath {
 		case "/xqsystem/router_name":
-			c.JSON(http.StatusOK, gin.H{"routerName": routerNames[routernum]})
+			c.JSON(http.StatusOK, gin.H{"routerName": getRouterName(routernum)})
 			return
 
 		case
@@ -346,12 +411,11 @@ func main() {
 
 	r.GET("/routerapi/:routernum/systemapi/gettemperature", func(c *gin.Context) {
 		routernum, err := strconv.Atoi(c.Param("routernum"))
-		logrus.Debug(tokens)
-		if err != nil {
+		if err != nil || !isValidRouterNum(routernum) {
 			c.JSON(http.StatusBadRequest, gin.H{"msg": "Parameter error"})
 			return
 		}
-		result := tp.GetTemperature(c, routernum, hardwares[routernum], dev)
+		result := tp.GetTemperature(c, routernum, getRouterHardware(routernum), dev)
 		if result.Success {
 			c.JSON(http.StatusOK, gin.H{
 				"data":   result.Data,
@@ -421,7 +485,7 @@ func main() {
 			fixupfloat = "false"
 		}
 		fixupfloat_bool, err1 := strconv.ParseBool(fixupfloat)
-		if err != nil || err1 != nil {
+		if err != nil || err1 != nil || !isValidRouterNum(routernum) {
 			c.JSON(http.StatusBadRequest, gin.H{"msg": "Parameter error"})
 			return
 		}
@@ -507,7 +571,9 @@ func main() {
 
 	if historyEnable {
 		c.AddFunc("@every "+strconv.Itoa(sampletime)+"s", func() {
-			database.Savetodb(databasepath, dev, tokens, maxsaved)
+			database.Savetodb(databasepath, dev, nil, maxsaved, func(routernum int) (map[string]interface{}, error) {
+				return handleRouterAPI(routernum, "/misystem/status")
+			})
 		})
 	}
 	c.Start()

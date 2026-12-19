@@ -12,11 +12,7 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-var (
-	cpuCmd  *exec.Cmd
-	w24gCmd *exec.Cmd
-	w5gCmd  *exec.Cmd
-)
+// 命令实例改为函数内局部变量，防止并发调用时共享指针冲突
 
 // TemperatureData 存储温度数据
 type TemperatureData struct {
@@ -59,10 +55,11 @@ func GetTemperature(c interface{}, routerNum int, hardware string, dev []config.
 		},
 	}
 
-	if !dev[routerNum].IsLocal {
+	if routerNum < 0 || routerNum >= len(dev) || !dev[routerNum].IsLocal {
 		return result
 	}
 
+	var cpuCmd, w24gCmd, w5gCmd *exec.Cmd
 	var cpuOut, w24gOut, w5gOut []byte
 	var cpuErr, w24gErr, w5gErr error
 	var cpuTemp, fanSpeed, w24gTemp, w5gTemp string
@@ -108,8 +105,8 @@ func GetTemperature(c interface{}, routerNum int, hardware string, dev []config.
 		w5gTemp = "0"
 	case "RB06":
 		cpuCmd = exec.Command("cat", "/sys/class/thermal/thermal_zone0/temp")
-		w24gCmd = exec.Command("iwpriv", "wl0", "stat", "|", "grep", "CurrentTemperature")
-		w5gCmd = exec.Command("iwpriv", "wl1", "stat", "|", "grep", "CurrentTemperature")
+		w24gCmd = exec.Command("iwpriv", "wl0", "stat")
+		w5gCmd = exec.Command("iwpriv", "wl1", "stat")
 		cpuOut, cpuErr = cpuCmd.Output()
 		w24gOut, w24gErr = w24gCmd.Output()
 		w5gOut, w5gErr = w5gCmd.Output()
@@ -133,9 +130,19 @@ func GetTemperature(c interface{}, routerNum int, hardware string, dev []config.
 		return result
 	}
 
-	// 处理错误并记录日志
-	if cpuErr != nil || w24gErr != nil || w5gErr != nil {
-		logrus.Error("Failed to get temperature, error message: " + cpuErr.Error() + w24gErr.Error() + w5gErr.Error())
+	// 处理错误并记录日志（安全拼接非 nil 错误，防止 nil.Error() 空指针崩溃）
+	var errMsgs []string
+	if cpuErr != nil {
+		errMsgs = append(errMsgs, "cpu: "+cpuErr.Error())
+	}
+	if w24gErr != nil {
+		errMsgs = append(errMsgs, "w24g: "+w24gErr.Error())
+	}
+	if w5gErr != nil {
+		errMsgs = append(errMsgs, "w5g: "+w5gErr.Error())
+	}
+	if len(errMsgs) > 0 {
+		logrus.Error("Failed to get temperature, error message: " + strings.Join(errMsgs, "; "))
 	}
 
 	// 转换温度数据并更新状态
