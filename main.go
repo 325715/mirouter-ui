@@ -145,6 +145,30 @@ func extractAPICode(result map[string]interface{}) (int, bool) {
 	return -1, false
 }
 
+// verifyAPIKey 强制要求配置了非空 api_key 且请求参数严格匹配，杜绝空串恒等绕过
+func verifyAPIKey(c *gin.Context) bool {
+	if strings.TrimSpace(api_key) == "" {
+		c.JSON(http.StatusForbidden, gin.H{"msg": "api_key is empty in config.yaml; sensitive endpoint disabled"})
+		return false
+	}
+	if c.Query("api_key") != api_key {
+		c.JSON(http.StatusUnauthorized, gin.H{"msg": "Authentication failed"})
+		return false
+	}
+	return true
+}
+
+// resolveStaticDir 优先使用当前目录预置的 static/，否则落入持久化 workdirectory/static（如 /app/data/static）
+func resolveStaticDir() string {
+	if _, err := os.Stat("static/index.html"); err == nil {
+		return "static"
+	}
+	if strings.TrimSpace(workdirectory) != "" {
+		return filepath.Join(workdirectory, "static")
+	}
+	return "static"
+}
+
 func getconfig(c *gin.Context) {
 	type DevNoPassword struct {
 		Key     string `json:"key"`
@@ -238,7 +262,13 @@ func handleRouterAPI(routernum int, apipath string) (map[string]interface{}, err
 		} else {
 			code, hasCode = extractAPICode(result)
 			if !hasCode {
-				err = fmt.Errorf("router response missing 'code' field (HTTP %d)", resp.StatusCode)
+				if resp.StatusCode == http.StatusOK && len(result) > 0 {
+					// 兼容部分小米 LuCI 接口（如 /xqsystem/fac_info）返回合法非空 JSON 但不含 code 字段
+					code = 0
+					hasCode = true
+				} else {
+					err = fmt.Errorf("router response missing 'code' field (HTTP %d)", resp.StatusCode)
+				}
 			}
 		}
 	}
@@ -338,19 +368,23 @@ func main() {
 		c.Next()
 	})
 
+	staticDir := resolveStaticDir()
 	if !tiny {
-		// 检查本地是否存在 static/index.html，如果不存在则自动拉取
-		if _, err := os.Stat("static/index.html"); os.IsNotExist(err) {
-			logrus.Info("本地未检测到 static/index.html，开始从 https://file.zhya.top/mi-ui-static.zip 自动下载最新静态资源包...")
-			err := downloadAndUnzip("https://file.zhya.top/mi-ui-static.zip", "static")
-			if err != nil {
-				logrus.Fatalf("下载并解压静态资源包失败: %v", err)
+		indexFile := filepath.Join(staticDir, "index.html")
+		if _, err := os.Stat(indexFile); os.IsNotExist(err) {
+			logrus.Infof("未检测到 %s，开始从 https://file.zhya.top/mi-ui-static.zip 自动下载最新静态资源包...", indexFile)
+			if err := downloadAndUnzip("https://file.zhya.top/mi-ui-static.zip", staticDir); err != nil {
+				logrus.Errorf("下载并解压静态资源包失败（后端 API 将继续运行，稍后可手动放入 %s）: %v", staticDir, err)
+				_ = os.MkdirAll(staticDir, 0755)
+			} else {
+				logrus.Infof("静态资源包下载并解压至 %s 成功！", staticDir)
 			}
-			logrus.Info("静态资源包下载并解压成功！")
+		} else {
+			logrus.Infof("已加载持久化前端静态目录: %s", staticDir)
 		}
 
 		// 使用物理磁盘目录进行极速挂载
-		r.StaticFS("/web/", http.Dir("static"))
+		r.StaticFS("/web/", http.Dir(staticDir))
 
 		// 重定向到 /web/
 		r.GET("/", func(c *gin.Context) {
@@ -391,20 +425,18 @@ func main() {
 
 		default:
 			if !safemode {
-				if c.Query("api_key") == api_key {
-					result, err := handleRouterAPI(routernum, apipath)
-					if err != nil {
-						c.JSON(http.StatusInternalServerError, gin.H{"msg": err.Error()})
-						return
-					}
-					c.JSON(http.StatusOK, result)
-					return
-				} else {
-					c.JSON(http.StatusUnauthorized, gin.H{"msg": "Authentication failed."})
+				if !verifyAPIKey(c) {
 					return
 				}
+				result, err := handleRouterAPI(routernum, apipath)
+				if err != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"msg": err.Error()})
+					return
+				}
+				c.JSON(http.StatusOK, result)
+				return
 			}
-			c.JSON(http.StatusForbidden, gin.H{"msg": "This API needs authentication."})
+			c.JSON(http.StatusForbidden, gin.H{"msg": "This API needs authentication (safemode is enabled)."})
 			return
 		}
 	})
@@ -519,13 +551,59 @@ func main() {
 		c.JSON(http.StatusOK, gin.H{"history": history})
 	})
 
-	r.GET("/systemapi/flushstatic", func(c *gin.Context) {
-		if c.Query("api_key") != api_key {
-			c.JSON(http.StatusUnauthorized, gin.H{"msg": "Authentication failed"})
+	// 永久路由器历史流量汇总与按时/天/月/年聚合查询接口（不受 maxsaved 滚动清理影响）
+	r.GET("/systemapi/getlongtermtraffic", func(c *gin.Context) {
+		rStr := c.DefaultQuery("routernum", "0")
+		routernum, err := strconv.Atoi(rStr)
+		if err != nil || !isValidRouterNum(routernum) {
+			c.JSON(http.StatusBadRequest, gin.H{"msg": "Parameter error"})
 			return
 		}
-		logrus.Info("收到手动刷新静态资源请求，开始重新下载解压...")
-		err := downloadAndUnzip("https://file.zhya.top/mi-ui-static.zip", "static")
+		if !historyEnable {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"msg": "History data is not enabled"})
+			return
+		}
+		granularity := c.DefaultQuery("granularity", "day")
+		rangeKey := c.DefaultQuery("range", "30d")
+		result := database.GetLongTermRouterTraffic(databasepath, routernum, granularity, rangeKey)
+		c.JSON(http.StatusOK, result)
+	})
+
+	// 永久终端设备流量排行榜（含离线历史设备）与单设备长期按日/按月流量序列接口
+	r.GET("/systemapi/getdevicetrafficstats", func(c *gin.Context) {
+		if !historyEnable {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"msg": "History data is not enabled"})
+			return
+		}
+		deviceMac := strings.TrimSpace(c.Query("devicemac"))
+		if deviceMac != "" {
+			if len(deviceMac) != 17 {
+				c.JSON(http.StatusBadRequest, gin.H{"msg": "Parameter error"})
+				return
+			}
+			granularity := c.DefaultQuery("granularity", "day")
+			series := database.GetSingleDeviceLongTermTraffic(databasepath, deviceMac, granularity)
+			c.JSON(http.StatusOK, gin.H{"series": series})
+			return
+		}
+
+		rStr := c.DefaultQuery("routernum", "0")
+		routernum, err := strconv.Atoi(rStr)
+		if err != nil || !isValidRouterNum(routernum) {
+			c.JSON(http.StatusBadRequest, gin.H{"msg": "Parameter error"})
+			return
+		}
+		rangeKey := c.DefaultQuery("range", "month")
+		devices := database.GetDeviceTrafficLeaderboard(databasepath, routernum, rangeKey)
+		c.JSON(http.StatusOK, gin.H{"devices": devices})
+	})
+
+	r.GET("/systemapi/flushstatic", func(c *gin.Context) {
+		if !verifyAPIKey(c) {
+			return
+		}
+		logrus.Infof("收到手动刷新静态资源请求，开始重新下载解压至 %s...", staticDir)
+		err := downloadAndUnzip("https://file.zhya.top/mi-ui-static.zip", staticDir)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"msg": "Flush static failed: " + err.Error()})
 			return
@@ -544,13 +622,13 @@ func main() {
 	})
 
 	r.GET("/systemapi/quit", func(c *gin.Context) {
-		if c.Query("api_key") != api_key {
-			c.JSON(http.StatusUnauthorized, gin.H{"msg": "Authentication failed"})
+		if !verifyAPIKey(c) {
 			return
 		}
 		go func() {
 			time.Sleep(1 * time.Second)
-			defer os.Exit(0)
+			database.CloseDatabase()
+			os.Exit(0)
 		}()
 		c.JSON(http.StatusOK, gin.H{"msg": "Shutting down"})
 	})
@@ -585,8 +663,9 @@ func main() {
 		<-quit
 		logrus.Info("Server is shutting down...")
 
-		// Stop scheduled task
+		// Stop scheduled task & flush SQLite WAL
 		c.Stop()
+		database.CloseDatabase()
 
 		logrus.Info("Server closed")
 		os.Exit(0)
@@ -653,8 +732,10 @@ func downloadAndUnzip(url string, destDir string) error {
 		// 拼接解压后的物理完整路径
 		fpath := filepath.Join(destDir, cleanedName)
 
-		// 检查路径安全（防止 Zip Slip 漏洞）
-		if !strings.HasPrefix(filepath.Clean(fpath), filepath.Clean(destDir)) {
+		// 严格检查路径安全（防止同前缀目录绕过 Zip Slip 防护）
+		cleanDest := filepath.Clean(destDir)
+		cleanPath := filepath.Clean(fpath)
+		if cleanPath != cleanDest && !strings.HasPrefix(cleanPath, cleanDest+string(os.PathSeparator)) {
 			continue
 		}
 

@@ -124,7 +124,7 @@ func LoadConfig() (*AppConfig, error) {
 		logrus.SetLevel(logrus.InfoLevel)
 	}
 
-	logrus.Info("Using embedded static resources")
+	logrus.Info("Configuration loaded successfully")
 
 	return Cfg, nil
 }
