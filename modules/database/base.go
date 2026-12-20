@@ -22,9 +22,17 @@ import (
 var statZone = time.FixedZone("CST", 8*3600)
 
 var (
-	dbMu       sync.Mutex
-	sharedDB   *gorm.DB
-	sharedPath string
+	dbMu             sync.Mutex
+	sharedDB         *gorm.DB
+	sharedPath       string
+	statusHTTPClient = &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:        32,
+			MaxIdleConnsPerHost: 8,
+			IdleConnTimeout:     90 * time.Second,
+		},
+	}
 )
 
 // High-resolution rolling history tables (bounded by maxsaved)
@@ -70,12 +78,12 @@ type RouterTrafficStat struct {
 
 type DeviceTrafficStat struct {
 	ID           uint      `gorm:"primaryKey"`
-	Mac          string    `gorm:"size:20;uniqueIndex:idx_dts_mac_date;index:idx_dts_date;index:idx_dts_month"`
+	Mac          string    `gorm:"size:20;uniqueIndex:idx_dts_router_mac_date;index:idx_dts_date;index:idx_dts_month"`
 	DevName      string    `gorm:"size:128"`
-	RouterNum    int       `gorm:"index"`
-	StatDate     string    `gorm:"size:10;uniqueIndex:idx_dts_mac_date;index:idx_dts_date"` // YYYY-MM-DD
-	StatMonth    string    `gorm:"size:7;index:idx_dts_month"`                               // YYYY-MM
-	StatYear     string    `gorm:"size:4;index"`                                            // YYYY
+	RouterNum    int       `gorm:"uniqueIndex:idx_dts_router_mac_date;index"`
+	StatDate     string    `gorm:"size:10;uniqueIndex:idx_dts_router_mac_date;index:idx_dts_date"` // YYYY-MM-DD
+	StatMonth    string    `gorm:"size:7;index:idx_dts_month"`                                      // YYYY-MM
+	StatYear     string    `gorm:"size:4;index"`                                                    // YYYY
 	UpBytes      int64     `json:"up_bytes"`
 	DownBytes    int64     `json:"down_bytes"`
 	MaxUpSpeed   int64     `json:"max_up_speed"`
@@ -227,6 +235,9 @@ func CheckDatabase(databasePath string) {
 		logrus.Errorf("打开数据库失败 (%s): %v", databasePath, err)
 		return
 	}
+
+	// 移除旧版不含 router_num 的唯一索引，避免多路由/Mesh 场景下同一设备同日冲突
+	db.Exec("DROP INDEX IF EXISTS idx_dts_mac_date;")
 
 	if err = db.AutoMigrate(
 		&RouterHistory{},
@@ -396,7 +407,7 @@ func backfillPermanentTrafficIfEmpty(db *gorm.DB) {
 				}
 				for mac := range seenMac {
 					tx.Save(&TrafficCheckpoint{
-						TargetKey:     "dev:" + mac,
+						TargetKey:     "dev:0:" + mac,
 						LastUpTotal:   prevUp[mac],
 						LastDownTotal: prevDown[mac],
 						UpdatedAt:     time.Now(),
@@ -468,18 +479,28 @@ func recordRouterPermanentTraffic(tx *gorm.DB, routerNum int, ip string, now tim
 	}
 }
 
-// recordDevicePermanentTraffic 增量写入终端设备日级永久流量账本（同时同步更新设备名称）
+// recordDevicePermanentTraffic 按 routerNum + mac 独立增量写入终端设备日级永久流量账本（避免多路由/Mesh 串表与跳变）
 func recordDevicePermanentTraffic(tx *gorm.DB, routerNum int, mac, devName string, now time.Time, upSpeed, downSpeed, upTotal, downTotal int64) {
 	mac = strings.ToUpper(strings.TrimSpace(mac))
 	if mac == "" {
 		return
 	}
-	cpKey := "dev:" + mac
+	cpKey := fmt.Sprintf("dev:%d:%s", routerNum, mac)
 	var cp TrafficCheckpoint
 	var deltaUp, deltaDown int64
 
 	err := tx.Where("target_key = ?", cpKey).First(&cp).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		// 兼容旧版未带 routerNum 的 checkpoint 键（平滑过渡到 router 0，避免升级瞬间重复计入）
+		legacyFound := false
+		if routerNum == 0 {
+			var legacyCP TrafficCheckpoint
+			if tx.Where("target_key = ?", "dev:"+mac).First(&legacyCP).Error == nil {
+				deltaUp = calcTrafficDelta(legacyCP.LastUpTotal, upTotal)
+				deltaDown = calcTrafficDelta(legacyCP.LastDownTotal, downTotal)
+				legacyFound = true
+			}
+		}
 		cp = TrafficCheckpoint{
 			TargetKey:     cpKey,
 			DevName:       devName,
@@ -488,6 +509,9 @@ func recordDevicePermanentTraffic(tx *gorm.DB, routerNum int, mac, devName strin
 			UpdatedAt:     now,
 		}
 		tx.Create(&cp)
+		if !legacyFound {
+			deltaUp, deltaDown = 0, 0
+		}
 	} else if err == nil {
 		deltaUp = calcTrafficDelta(cp.LastUpTotal, upTotal)
 		deltaDown = calcTrafficDelta(cp.LastDownTotal, downTotal)
@@ -502,12 +526,12 @@ func recordDevicePermanentTraffic(tx *gorm.DB, routerNum int, mac, devName strin
 
 	// 若该设备早期回填记录没有设备名，顺带补齐名称
 	if devName != "" {
-		tx.Model(&DeviceTrafficStat{}).Where("mac = ? AND (dev_name = '' OR dev_name IS NULL)", mac).Update("dev_name", devName)
+		tx.Model(&DeviceTrafficStat{}).Where("router_num = ? AND mac = ? AND (dev_name = '' OR dev_name IS NULL)", routerNum, mac).Update("dev_name", devName)
 	}
 
 	_, dStr, mStr, yStr := formatTimeBuckets(now)
 	var stat DeviceTrafficStat
-	err = tx.Where("mac = ? AND stat_date = ?", mac, dStr).First(&stat).Error
+	err = tx.Where("router_num = ? AND mac = ? AND stat_date = ?", routerNum, mac, dStr).First(&stat).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		stat = DeviceTrafficStat{
 			Mac:          mac,
@@ -836,8 +860,7 @@ func fetchRouterStatusHTTP(ip string, token string) (map[string]interface{}, err
 		return nil, fmt.Errorf("empty token")
 	}
 	url := fmt.Sprintf("http://%s/cgi-bin/luci/;stok=%s/api/misystem/status", ip, token)
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(url)
+	resp, err := statusHTTPClient.Get(url)
 	if err != nil {
 		return nil, err
 	}

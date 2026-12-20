@@ -53,8 +53,18 @@ var (
 
 var (
 	stateMutex        sync.RWMutex
-	reconnectMutex    sync.Mutex
+	reconnectMuMap    sync.Mutex
+	reconnectMutexes  map[int]*sync.Mutex
+	lastReconnectMu   sync.Mutex
 	lastReconnectTime map[int]time.Time
+	routerHTTPClient  = &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:        64,
+			MaxIdleConnsPerHost: 16,
+			IdleConnTimeout:     90 * time.Second,
+		},
+	}
 )
 
 type Config struct {
@@ -89,6 +99,7 @@ func init() {
 	routerNames = make(map[int]string)
 	hardwares = make(map[int]string)
 	isLocals = make(map[int]bool)
+	reconnectMutexes = make(map[int]*sync.Mutex)
 	lastReconnectTime = make(map[int]time.Time)
 	address = cfg.Address
 	skipCheck = cfg.SkipCheck
@@ -102,6 +113,17 @@ func GetCpuPercent() float64 {
 		return 0
 	}
 	return percent[0] / 100
+}
+
+func getRouterReconnectMutex(routernum int) *sync.Mutex {
+	reconnectMuMap.Lock()
+	defer reconnectMuMap.Unlock()
+	mu, ok := reconnectMutexes[routernum]
+	if !ok {
+		mu = &sync.Mutex{}
+		reconnectMutexes[routernum] = mu
+	}
+	return mu
 }
 
 func isValidRouterNum(routernum int) bool {
@@ -244,9 +266,8 @@ func handleRouterAPI(routernum int, apipath string) (map[string]interface{}, err
 	tok := getRouterToken(routernum)
 	url := fmt.Sprintf("http://%s/cgi-bin/luci/;stok=%s/api/%s", ip, tok, apipath)
 
-	// 1. 设置严格的 5 秒超时保护，防止断网长期挂起
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(url)
+	// 1. 复用全局 Keep-Alive HTTP 连接池，并保留严格的 5 秒超时保护
+	resp, err := routerHTTPClient.Get(url)
 
 	var result map[string]interface{}
 	code := -1
@@ -275,12 +296,19 @@ func handleRouterAPI(routernum int, apipath string) (map[string]interface{}, err
 
 	// 2. 检测到网络故障（err != nil）、令牌为空或会话失效（code == 1101 表示 stok 过期）时，触发静默自愈
 	if err != nil || tok == "" || code == 1101 {
-		// 按单台路由器独立计时的 15 秒重连冷却保护，防止某台离线路由器阻塞其他在线路由器的重连
-		reconnectMutex.Lock()
+		// 按单台路由器独立加锁 + 15 秒重连冷却保护，彻底避免某台离线路由器阻塞其他在线路由器的重连
+		rMu := getRouterReconnectMutex(routernum)
+		rMu.Lock()
 		now := time.Now()
 		shouldRetry := false
-		if now.Sub(lastReconnectTime[routernum]) > 15*time.Second {
+		lastReconnectMu.Lock()
+		expired := now.Sub(lastReconnectTime[routernum]) > 15*time.Second
+		if expired {
 			lastReconnectTime[routernum] = now
+		}
+		lastReconnectMu.Unlock()
+
+		if expired {
 			logrus.Warnf("检测到路由器 %s 连接断开或令牌失效 (code:%d, err:%v)，正在静默尝试登录重连并获取新 stok...", ip, code, err)
 
 			// 仅重连当前故障路由器，避免被其他离线路由器拖慢
@@ -291,13 +319,13 @@ func handleRouterAPI(routernum int, apipath string) (map[string]interface{}, err
 				logrus.Warnf("路由器 %s 静默登录重连尝试失败（依然离线中）: %v", ip, loginErr)
 			}
 		}
-		reconnectMutex.Unlock()
+		rMu.Unlock()
 
 		// 若本次或其它并发协程刚刚刷新出了有效新 Token，则针对 Token 失效/空 Token 进行无感二次重发
 		newTok := getRouterToken(routernum)
 		if (code == 1101 || tok == "") && (shouldRetry || (newTok != "" && newTok != tok)) {
 			retryUrl := fmt.Sprintf("http://%s/cgi-bin/luci/;stok=%s/api/%s", ip, newTok, apipath)
-			retryResp, retryErr := client.Get(retryUrl)
+			retryResp, retryErr := routerHTTPClient.Get(retryUrl)
 			if retryErr == nil {
 				defer retryResp.Body.Close()
 				retryBody, readErr := io.ReadAll(retryResp.Body)
@@ -633,16 +661,26 @@ func main() {
 		c.JSON(http.StatusOK, gin.H{"msg": "Shutting down"})
 	})
 
-	// 启动时登录：若网络不通（返回 err），则进入 5 秒一轮的静默重试机制，绝不暴毙！
-	for {
-		err := gettoken(dev)
-		if err == nil {
-			logrus.Info("所有配置的路由器登录认证成功，服务顺利拉起！")
-			break
-		}
-		logrus.Warnf("启动时登录失败（可能是路由器离线或网络未畅通），5秒后重新尝试握手... 详情: %v", err)
-		time.Sleep(5 * time.Second)
+	// 启动时并发尝试登录各路由器：单台离线绝不阻塞 Web 服务启动，在线路由器立即可用
+	// 离线路由器将由后台重试与定时刷新任务静默自愈重连
+	var startupWG sync.WaitGroup
+	onlineCount := 0
+	var onlineMu sync.Mutex
+	for i, d := range dev {
+		startupWG.Add(1)
+		go func(idx int, item config.Dev) {
+			defer startupWG.Done()
+			if err := refreshSingleToken(idx, item); err != nil {
+				logrus.Warnf("启动时获取路由器 #%d (%s) 令牌失败（不阻塞服务启动，后台将自动重连）: %v", idx, item.IP, err)
+				return
+			}
+			onlineMu.Lock()
+			onlineCount++
+			onlineMu.Unlock()
+		}(i, d)
 	}
+	startupWG.Wait()
+	logrus.Infof("启动初始握手完成：%d/%d 台路由器在线，Web 服务立即启动！", onlineCount, len(dev))
 
 	database.CheckDatabase(databasepath)
 	c.AddFunc("@every "+strconv.Itoa(flushTokenTime)+"s", func() { gettoken(dev) })

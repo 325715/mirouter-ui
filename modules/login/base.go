@@ -18,6 +18,15 @@ import (
 
 // GetToken 每次调用使用局部变量，避免并发读写包级全局变量引发竞态
 
+var sharedHTTPClient = &http.Client{
+	Timeout: 5 * time.Second,
+	Transport: &http.Transport{
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     90 * time.Second,
+	},
+}
+
 func createNonce() string {
 	typeVar := 0
 	deviceID := "00:e0:4f:27:3d:09" //MAC
@@ -51,10 +60,9 @@ func newhashPassword(pwd string, nonce string, key string) string {
 	return noncePwdKeyHashStr
 }
 func getrouterinfo(ip string) (bool, string, string, error) {
-	// 发送 GET 请求，设置 5 秒超时
+	// 发送 GET 请求，复用全局 Keep-Alive 连接池，设置 5 秒超时
 	ourl := fmt.Sprintf("http://%s/cgi-bin/luci/api/xqsystem/init_info", ip)
-	client := &http.Client{Timeout: 5 * time.Second}
-	response, err := client.Get(ourl)
+	response, err := sharedHTTPClient.Get(ourl)
 	if err != nil {
 		return false, "", "", fmt.Errorf("GET init_info failed: %w", err)
 	}
@@ -98,13 +106,11 @@ func getrouterinfo(ip string) (bool, string, string, error) {
 }
 
 func CheckRouterAvailability(ip string) bool {
-	client := http.Client{
-		Timeout: 5 * time.Second,
-	}
-
 	for i := range 5 {
-		_, err := client.Get("http://" + ip)
+		resp, err := sharedHTTPClient.Get("http://" + ip)
 		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
 			return true
 		}
 		logrus.Info("Router " + ip + " is not available, retrying for " + fmt.Sprint(i+1) + " times... Error details:")
@@ -153,9 +159,8 @@ func GetToken(password string, key string, ip string, skipCheck bool) (string, s
 	params.Set("logtype", "2")
 	params.Set("nonce", nonce)
 
-	// 使用带有 5 秒严格超时限制的 http 客户端，防止掉线长久等待堵塞
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.PostForm(ourl, params)
+	// 复用全局 Keep-Alive 连接池，带有 5 秒严格超时限制，防止掉线长久等待堵塞
+	resp, err := sharedHTTPClient.PostForm(ourl, params)
 	if err != nil {
 		// 🚨 网络掉线或网络不可达，只优雅返回 error，绝不执行 os.Exit 崩溃！
 		return "", "", "", fmt.Errorf("login connection error (router might be offline or restarting): %w", err)
