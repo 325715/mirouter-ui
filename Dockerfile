@@ -1,22 +1,21 @@
-ARG VERSION
-
 FROM golang:alpine AS builder
 
 WORKDIR /app
 
 COPY . .
 
-RUN go run unzip.go && rm unzip.go
+RUN go run unzip.go && rm unzip.go \
+    && mkdir -p /app/static \
+    && unzip -q mi-ui-static.zip -d /app/static
 
-RUN echo "Building version: $VERSION"
-
-RUN go build -mod=vendor -ldflags "-X 'main.Version=$VERSION'"  -o main .
+RUN go build -mod=vendor -o main .
 
 FROM alpine:3.18
 
 WORKDIR /app
 
 COPY --from=builder /app/main /app/main
+COPY --from=builder /app/static /app/static
 
 EXPOSE 6789
 
