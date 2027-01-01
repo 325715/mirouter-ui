@@ -2,7 +2,9 @@ package main
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
+	"errors"
 	_ "flag"
 	"fmt"
 	"io"
@@ -51,12 +53,20 @@ var (
 	skipCheck      bool
 )
 
+const (
+	authRejectBackoff     = 10 * time.Minute
+	manualRefreshCooldown = 30 * time.Second
+)
+
 var (
 	stateMutex        sync.RWMutex
 	reconnectMuMap    sync.Mutex
 	reconnectMutexes  map[int]*sync.Mutex
 	lastReconnectMu   sync.Mutex
 	lastReconnectTime map[int]time.Time
+	authBackoffUntil  map[int]time.Time
+	manualRefreshMu   sync.Mutex
+	lastManualRefresh time.Time
 	routerHTTPClient  = &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
@@ -101,6 +111,7 @@ func init() {
 	isLocals = make(map[int]bool)
 	reconnectMutexes = make(map[int]*sync.Mutex)
 	lastReconnectTime = make(map[int]time.Time)
+	authBackoffUntil = make(map[int]time.Time)
 	address = cfg.Address
 	skipCheck = cfg.SkipCheck
 	// go func() {
@@ -229,13 +240,33 @@ func getconfig(c *gin.Context) {
 }
 
 func refreshSingleToken(index int, d config.Dev) error {
+	lastReconnectMu.Lock()
+	until := authBackoffUntil[index]
+	lastReconnectMu.Unlock()
+	if now := time.Now(); now.Before(until) {
+		return fmt.Errorf("路由器 #%d (%s) 处于认证失败冷却期（剩余 %s），请检查 config.yaml 密码配置", index, d.IP, until.Sub(now).Round(time.Second))
+	}
+
 	token, routerName, hardware, err := login.GetToken(d.Password, d.Key, d.IP, skipCheck)
-	stateMutex.Lock()
-	defer stateMutex.Unlock()
 	if err != nil {
+		if errors.Is(err, login.ErrAuthRejected) {
+			lastReconnectMu.Lock()
+			authBackoffUntil[index] = time.Now().Add(authRejectBackoff)
+			lastReconnectMu.Unlock()
+			logrus.Errorf("路由器 #%d (%s) 认证被拒绝，已暂停该路由器自动登录 %s 以防触发路由器封禁，请检查 config.yaml 密码配置", index, d.IP, authRejectBackoff)
+		}
+		stateMutex.Lock()
 		tokens[index] = ""
+		stateMutex.Unlock()
 		return err
 	}
+
+	lastReconnectMu.Lock()
+	delete(authBackoffUntil, index)
+	lastReconnectMu.Unlock()
+
+	stateMutex.Lock()
+	defer stateMutex.Unlock()
 	tokens[index] = token
 	routerNames[index] = routerName
 	hardwares[index] = hardware
@@ -262,9 +293,13 @@ func handleRouterAPI(routernum int, apipath string) (map[string]interface{}, err
 	if !isValidRouterNum(routernum) {
 		return nil, fmt.Errorf("router index out of range: %d", routernum)
 	}
+	if strings.Contains(apipath, "..") {
+		return nil, fmt.Errorf("invalid api path: %s", apipath)
+	}
+	cleanPath := strings.TrimPrefix(apipath, "/")
 	ip := dev[routernum].IP
 	tok := getRouterToken(routernum)
-	url := fmt.Sprintf("http://%s/cgi-bin/luci/;stok=%s/api/%s", ip, tok, apipath)
+	url := fmt.Sprintf("http://%s/cgi-bin/luci/;stok=%s/api/%s", ip, tok, cleanPath)
 
 	// 1. 复用全局 Keep-Alive HTTP 连接池，并保留严格的 5 秒超时保护
 	resp, err := routerHTTPClient.Get(url)
@@ -272,8 +307,10 @@ func handleRouterAPI(routernum int, apipath string) (map[string]interface{}, err
 	var result map[string]interface{}
 	code := -1
 	hasCode := false
+	httpStatus := 0
 
 	if err == nil {
+		httpStatus = resp.StatusCode
 		defer resp.Body.Close()
 		body, readErr := io.ReadAll(resp.Body)
 		if readErr != nil {
@@ -294,8 +331,11 @@ func handleRouterAPI(routernum int, apipath string) (map[string]interface{}, err
 		}
 	}
 
-	// 2. 检测到网络故障（err != nil）、令牌为空或会话失效（code == 1101 表示 stok 过期）时，触发静默自愈
-	if err != nil || tok == "" || code == 1101 {
+	authExpired := tok == "" || code == 1101 || code == 401 || code == 1501 ||
+		httpStatus == http.StatusUnauthorized || httpStatus == http.StatusForbidden
+
+	// 2. 检测到网络故障（err != nil）、令牌为空或会话失效（HTTP 401/403 或 code 1101/401/1501）时，触发静默自愈
+	if err != nil || authExpired {
 		// 按单台路由器独立加锁 + 15 秒重连冷却保护，彻底避免某台离线路由器阻塞其他在线路由器的重连
 		rMu := getRouterReconnectMutex(routernum)
 		rMu.Lock()
@@ -309,7 +349,7 @@ func handleRouterAPI(routernum int, apipath string) (map[string]interface{}, err
 		lastReconnectMu.Unlock()
 
 		if expired {
-			logrus.Warnf("检测到路由器 %s 连接断开或令牌失效 (code:%d, err:%v)，正在静默尝试登录重连并获取新 stok...", ip, code, err)
+			logrus.Warnf("检测到路由器 %s 连接断开或令牌失效 (http:%d, code:%d, err:%v)，正在静默尝试登录重连并获取新 stok...", ip, httpStatus, code, err)
 
 			// 仅重连当前故障路由器，避免被其他离线路由器拖慢
 			if loginErr := refreshSingleToken(routernum, dev[routernum]); loginErr == nil {
@@ -321,19 +361,23 @@ func handleRouterAPI(routernum int, apipath string) (map[string]interface{}, err
 		}
 		rMu.Unlock()
 
-		// 若本次或其它并发协程刚刚刷新出了有效新 Token，则针对 Token 失效/空 Token 进行无感二次重发
+		// 只要本次重连成功，或其他并发协程刚刚刷新出了新的有效 Token，立即无感二次重发
 		newTok := getRouterToken(routernum)
-		if (code == 1101 || tok == "") && (shouldRetry || (newTok != "" && newTok != tok)) {
-			retryUrl := fmt.Sprintf("http://%s/cgi-bin/luci/;stok=%s/api/%s", ip, newTok, apipath)
+		if shouldRetry || (newTok != "" && newTok != tok) {
+			retryUrl := fmt.Sprintf("http://%s/cgi-bin/luci/;stok=%s/api/%s", ip, newTok, cleanPath)
 			retryResp, retryErr := routerHTTPClient.Get(retryUrl)
 			if retryErr == nil {
 				defer retryResp.Body.Close()
 				retryBody, readErr := io.ReadAll(retryResp.Body)
 				var retryResult map[string]interface{}
 				if readErr == nil && json.Unmarshal(retryBody, &retryResult) == nil && retryResult != nil {
-					if retryCode, ok := extractAPICode(retryResult); ok && retryCode == 0 {
+					retryCode, ok := extractAPICode(retryResult)
+					if !ok && retryResp.StatusCode == http.StatusOK && len(retryResult) > 0 {
+						retryCode, ok = 0, true
+					}
+					if ok && retryCode == 0 {
 						logrus.Info("自动无感重试并获取数据成功！")
-						if isRouterLocal(routernum) && apipath == "/misystem/status" {
+						if isRouterLocal(routernum) && cleanPath == "misystem/status" {
 							cpuPercent := GetCpuPercent()
 							if cpuMap, ok := retryResult["cpu"].(map[string]interface{}); ok {
 								cpuMap["load"] = cpuPercent
@@ -359,7 +403,7 @@ func handleRouterAPI(routernum int, apipath string) (map[string]interface{}, err
 		return nil, fmt.Errorf("xiaomi router api response failed with code: %d", code)
 	}
 
-	if isRouterLocal(routernum) && apipath == "/misystem/status" {
+	if isRouterLocal(routernum) && cleanPath == "misystem/status" {
 		cpuPercent := GetCpuPercent()
 		if cpuMap, ok := result["cpu"].(map[string]interface{}); ok {
 			cpuMap["load"] = cpuPercent
@@ -427,6 +471,10 @@ func main() {
 			return
 		}
 		apipath := c.Param("apipath")
+		if strings.Contains(apipath, "..") {
+			c.JSON(http.StatusBadRequest, gin.H{"msg": "Invalid API path"})
+			return
+		}
 		logrus.Debug(apipath)
 
 		switch apipath {
@@ -609,8 +657,17 @@ func main() {
 				c.JSON(http.StatusBadRequest, gin.H{"msg": "Parameter error"})
 				return
 			}
+			routerNumFilter := -1
+			if rStr := strings.TrimSpace(c.Query("routernum")); rStr != "" {
+				parsed, err := strconv.Atoi(rStr)
+				if err != nil || !isValidRouterNum(parsed) {
+					c.JSON(http.StatusBadRequest, gin.H{"msg": "Parameter error"})
+					return
+				}
+				routerNumFilter = parsed
+			}
 			granularity := c.DefaultQuery("granularity", "day")
-			series := database.GetSingleDeviceLongTermTraffic(databasepath, deviceMac, granularity)
+			series := database.GetSingleDeviceLongTermTraffic(databasepath, deviceMac, granularity, routerNumFilter)
 			c.JSON(http.StatusOK, gin.H{"series": series})
 			return
 		}
@@ -639,7 +696,26 @@ func main() {
 		c.JSON(http.StatusOK, gin.H{"msg": "Static resources flushed successfully"})
 	})
 
+	shutdownCh := make(chan struct{})
+	var shutdownOnce sync.Once
+	triggerShutdown := func() {
+		shutdownOnce.Do(func() {
+			close(shutdownCh)
+		})
+	}
+
 	r.GET("/systemapi/refresh", func(c *gin.Context) {
+		manualRefreshMu.Lock()
+		now := time.Now()
+		if elapsed := now.Sub(lastManualRefresh); elapsed < manualRefreshCooldown {
+			remaining := (manualRefreshCooldown - elapsed).Round(time.Second)
+			manualRefreshMu.Unlock()
+			c.JSON(http.StatusTooManyRequests, gin.H{"msg": fmt.Sprintf("Refresh too frequent, please retry in %s", remaining)})
+			return
+		}
+		lastManualRefresh = now
+		manualRefreshMu.Unlock()
+
 		err := gettoken(dev)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"msg": "Refresh token failed: " + err.Error()})
@@ -653,12 +729,11 @@ func main() {
 		if !verifyAPIKey(c) {
 			return
 		}
-		go func() {
-			time.Sleep(1 * time.Second)
-			database.CloseDatabase()
-			os.Exit(0)
-		}()
 		c.JSON(http.StatusOK, gin.H{"msg": "Shutting down"})
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			triggerShutdown()
+		}()
 	})
 
 	// 启动时并发尝试登录各路由器：单台离线绝不阻塞 Web 服务启动，在线路由器立即可用
@@ -694,22 +769,39 @@ func main() {
 	}
 	c.Start()
 
+	srv := &http.Server{
+		Addr:    fmt.Sprintf("%s:%d", address, port),
+		Handler: r,
+	}
+
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
-
 	go func() {
 		<-quit
-		logrus.Info("Server is shutting down...")
-
-		// Stop scheduled task & flush SQLite WAL
-		c.Stop()
-		database.CloseDatabase()
-
-		logrus.Info("Server closed")
-		os.Exit(0)
+		triggerShutdown()
 	}()
 
-	r.Run(fmt.Sprintf("%s:%d", address, port))
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logrus.Fatalf("HTTP server listen failed: %v", err)
+		}
+	}()
+
+	<-shutdownCh
+	logrus.Info("Server is shutting down...")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logrus.Errorf("HTTP server graceful shutdown error: %v", err)
+	}
+
+	// Stop scheduled tasks and wait for in-flight jobs to finish before closing SQLite
+	cronCtx := c.Stop()
+	<-cronCtx.Done()
+	database.CloseDatabase()
+
+	logrus.Info("Server closed")
 }
 
 // downloadAndUnzip 从指定的 URL 下载 Zip 资源并解压到目标目录

@@ -421,7 +421,7 @@ func backfillPermanentTrafficIfEmpty(db *gorm.DB) {
 }
 
 // recordRouterPermanentTraffic 增量写入路由器小时级永久流量账本
-func recordRouterPermanentTraffic(tx *gorm.DB, routerNum int, ip string, now time.Time, upSpeed, downSpeed, upTotal, downTotal int64) {
+func recordRouterPermanentTraffic(tx *gorm.DB, routerNum int, ip string, now time.Time, upSpeed, downSpeed, upTotal, downTotal int64) error {
 	cpKey := fmt.Sprintf("router:%d", routerNum)
 	var cp TrafficCheckpoint
 	var deltaUp, deltaDown int64
@@ -434,14 +434,20 @@ func recordRouterPermanentTraffic(tx *gorm.DB, routerNum int, ip string, now tim
 			LastDownTotal: downTotal,
 			UpdatedAt:     now,
 		}
-		tx.Create(&cp)
+		if err := tx.Create(&cp).Error; err != nil {
+			return fmt.Errorf("create router checkpoint failed: %w", err)
+		}
 	} else if err == nil {
 		deltaUp = calcTrafficDelta(cp.LastUpTotal, upTotal)
 		deltaDown = calcTrafficDelta(cp.LastDownTotal, downTotal)
 		cp.LastUpTotal = upTotal
 		cp.LastDownTotal = downTotal
 		cp.UpdatedAt = now
-		tx.Save(&cp)
+		if err := tx.Save(&cp).Error; err != nil {
+			return fmt.Errorf("save router checkpoint failed: %w", err)
+		}
+	} else {
+		return fmt.Errorf("query router checkpoint failed: %w", err)
 	}
 
 	hStr, dStr, mStr, yStr := formatTimeBuckets(now)
@@ -462,7 +468,9 @@ func recordRouterPermanentTraffic(tx *gorm.DB, routerNum int, ip string, now tim
 			SampleCount:  1,
 			UpdatedAt:    now,
 		}
-		tx.Create(&stat)
+		if err := tx.Create(&stat).Error; err != nil {
+			return fmt.Errorf("create router traffic stat failed: %w", err)
+		}
 	} else if err == nil {
 		stat.UpBytes += deltaUp
 		stat.DownBytes += deltaDown
@@ -475,15 +483,20 @@ func recordRouterPermanentTraffic(tx *gorm.DB, routerNum int, ip string, now tim
 		stat.Ip = ip
 		stat.SampleCount++
 		stat.UpdatedAt = now
-		tx.Save(&stat)
+		if err := tx.Save(&stat).Error; err != nil {
+			return fmt.Errorf("save router traffic stat failed: %w", err)
+		}
+	} else {
+		return fmt.Errorf("query router traffic stat failed: %w", err)
 	}
+	return nil
 }
 
 // recordDevicePermanentTraffic 按 routerNum + mac 独立增量写入终端设备日级永久流量账本（避免多路由/Mesh 串表与跳变）
-func recordDevicePermanentTraffic(tx *gorm.DB, routerNum int, mac, devName string, now time.Time, upSpeed, downSpeed, upTotal, downTotal int64) {
+func recordDevicePermanentTraffic(tx *gorm.DB, routerNum int, mac, devName string, now time.Time, upSpeed, downSpeed, upTotal, downTotal int64) error {
 	mac = strings.ToUpper(strings.TrimSpace(mac))
 	if mac == "" {
-		return
+		return nil
 	}
 	cpKey := fmt.Sprintf("dev:%d:%s", routerNum, mac)
 	var cp TrafficCheckpoint
@@ -508,7 +521,9 @@ func recordDevicePermanentTraffic(tx *gorm.DB, routerNum int, mac, devName strin
 			LastDownTotal: downTotal,
 			UpdatedAt:     now,
 		}
-		tx.Create(&cp)
+		if err := tx.Create(&cp).Error; err != nil {
+			return fmt.Errorf("create device checkpoint failed: %w", err)
+		}
 		if !legacyFound {
 			deltaUp, deltaDown = 0, 0
 		}
@@ -521,12 +536,18 @@ func recordDevicePermanentTraffic(tx *gorm.DB, routerNum int, mac, devName strin
 		cp.LastUpTotal = upTotal
 		cp.LastDownTotal = downTotal
 		cp.UpdatedAt = now
-		tx.Save(&cp)
+		if err := tx.Save(&cp).Error; err != nil {
+			return fmt.Errorf("save device checkpoint failed: %w", err)
+		}
+	} else {
+		return fmt.Errorf("query device checkpoint failed: %w", err)
 	}
 
 	// 若该设备早期回填记录没有设备名，顺带补齐名称
 	if devName != "" {
-		tx.Model(&DeviceTrafficStat{}).Where("router_num = ? AND mac = ? AND (dev_name = '' OR dev_name IS NULL)", routerNum, mac).Update("dev_name", devName)
+		if err := tx.Model(&DeviceTrafficStat{}).Where("router_num = ? AND mac = ? AND (dev_name = '' OR dev_name IS NULL)", routerNum, mac).Update("dev_name", devName).Error; err != nil {
+			return fmt.Errorf("backfill device name failed: %w", err)
+		}
 	}
 
 	_, dStr, mStr, yStr := formatTimeBuckets(now)
@@ -546,7 +567,9 @@ func recordDevicePermanentTraffic(tx *gorm.DB, routerNum int, mac, devName strin
 			MaxDownSpeed: downSpeed,
 			UpdatedAt:    now,
 		}
-		tx.Create(&stat)
+		if err := tx.Create(&stat).Error; err != nil {
+			return fmt.Errorf("create device traffic stat failed: %w", err)
+		}
 	} else if err == nil {
 		stat.UpBytes += deltaUp
 		stat.DownBytes += deltaDown
@@ -561,8 +584,13 @@ func recordDevicePermanentTraffic(tx *gorm.DB, routerNum int, mac, devName strin
 		}
 		stat.RouterNum = routerNum
 		stat.UpdatedAt = now
-		tx.Save(&stat)
+		if err := tx.Save(&stat).Error; err != nil {
+			return fmt.Errorf("save device traffic stat failed: %w", err)
+		}
+	} else {
+		return fmt.Errorf("query device traffic stat failed: %w", err)
 	}
+	return nil
 }
 
 // StatusFetcher 用于拉取指定路由器的 /misystem/status 数据
@@ -611,18 +639,24 @@ func Savetodb(databasePath string, dev []config.Dev, tokens map[int]string, maxs
 			continue
 		}
 
-		_ = db.Transaction(func(tx *gorm.DB) error {
+		txErr := db.Transaction(func(tx *gorm.DB) error {
 			// 1. 写入永久路由器流量账本（永不随 maxsaved 删除）
-			recordRouterPermanentTraffic(tx, routerNum, ip, now, upSpeed, downSpeed, upTotal, downTotal)
+			if err := recordRouterPermanentTraffic(tx, routerNum, ip, now, upSpeed, downSpeed, upTotal, downTotal); err != nil {
+				return err
+			}
 
 			// 2. 写入近期细粒度滚动采样表
 			var count int64
-			tx.Model(&RouterHistory{}).Where("router_num = ?", routerNum).Count(&count)
-			if maxsaved > 0 && count >= int64(maxsaved) {
-				tx.Exec("DELETE FROM router_histories WHERE router_num = ? AND id IN (SELECT id FROM router_histories WHERE router_num = ? ORDER BY id ASC LIMIT ?);",
-					routerNum, routerNum, count-int64(maxsaved)+1)
+			if err := tx.Model(&RouterHistory{}).Where("router_num = ?", routerNum).Count(&count).Error; err != nil {
+				return fmt.Errorf("count router_histories failed: %w", err)
 			}
-			tx.Create(&RouterHistory{
+			if maxsaved > 0 && count >= int64(maxsaved) {
+				if err := tx.Exec("DELETE FROM router_histories WHERE router_num = ? AND id IN (SELECT id FROM router_histories WHERE router_num = ? ORDER BY id ASC LIMIT ?);",
+					routerNum, routerNum, count-int64(maxsaved)+1).Error; err != nil {
+					return fmt.Errorf("prune router_histories failed: %w", err)
+				}
+			}
+			if err := tx.Create(&RouterHistory{
 				Ip:        ip,
 				RouterNum: routerNum,
 				Cpu:       cpuLoad,
@@ -633,7 +667,9 @@ func Savetodb(databasePath string, dev []config.Dev, tokens map[int]string, maxs
 				UpTotal:   upTotal,
 				DownTotal: downTotal,
 				DeviceNum: deviceNum,
-			})
+			}).Error; err != nil {
+				return fmt.Errorf("insert router_histories failed: %w", err)
+			}
 
 			// 3. 遍历在线终端写入永久设备账本 + 近期滚动表
 			for _, devItem := range devs {
@@ -658,24 +694,35 @@ func Savetodb(databasePath string, dev []config.Dev, tokens map[int]string, maxs
 				}
 
 				// 永久设备流量归档
-				recordDevicePermanentTraffic(tx, routerNum, info.Mac, info.DevName, now, info.UpSpeed, info.DownSpeed, info.UploadTotal, info.DownloadTotal)
+				if err := recordDevicePermanentTraffic(tx, routerNum, info.Mac, info.DevName, now, info.UpSpeed, info.DownSpeed, info.UploadTotal, info.DownloadTotal); err != nil {
+					return err
+				}
 
 				// 近期细粒度设备采样滚动表
-				tx.Create(&DevicesHistory{
+				if err := tx.Create(&DevicesHistory{
 					Mac:       info.Mac,
 					UpSpeed:   info.UpSpeed,
 					DownSpeed: info.DownSpeed,
 					UpTotal:   info.UploadTotal,
 					DownTotal: info.DownloadTotal,
-				})
-				tx.Model(&DevicesHistory{}).Where("mac = ?", info.Mac).Count(&count)
+				}).Error; err != nil {
+					return fmt.Errorf("insert devices_histories failed: %w", err)
+				}
+				if err := tx.Model(&DevicesHistory{}).Where("mac = ?", info.Mac).Count(&count).Error; err != nil {
+					return fmt.Errorf("count devices_histories failed: %w", err)
+				}
 				if maxsaved > 0 && count >= int64(maxsaved) {
-					tx.Exec("DELETE FROM devices_histories WHERE mac = ? AND id IN (SELECT id FROM devices_histories WHERE mac = ? ORDER BY id ASC LIMIT ?);",
-						info.Mac, info.Mac, count-int64(maxsaved)+1)
+					if err := tx.Exec("DELETE FROM devices_histories WHERE mac = ? AND id IN (SELECT id FROM devices_histories WHERE mac = ? ORDER BY id ASC LIMIT ?);",
+						info.Mac, info.Mac, count-int64(maxsaved)+1).Error; err != nil {
+						return fmt.Errorf("prune devices_histories failed: %w", err)
+					}
 				}
 			}
 			return nil
 		})
+		if txErr != nil {
+			logrus.Errorf("路由器 #%d (%s) 历史采样写入事务失败（已回滚）: %v", routerNum, ip, txErr)
+		}
 	}
 }
 
@@ -782,8 +829,8 @@ func GetDeviceTrafficLeaderboard(databasePath string, routerNum int, rangeKey st
 	return items
 }
 
-// GetSingleDeviceLongTermTraffic 查询单台设备的永久按日/按月/按年流量趋势
-func GetSingleDeviceLongTermTraffic(databasePath string, mac string, granularity string) []TrafficBucketPoint {
+// GetSingleDeviceLongTermTraffic 查询单台设备的永久按日/按月/按年流量趋势（routerNum >= 0 时按指定路由器过滤，避免多路由/Mesh 重复叠加）
+func GetSingleDeviceLongTermTraffic(databasePath string, mac string, granularity string, routerNum int) []TrafficBucketPoint {
 	series := []TrafficBucketPoint{}
 	mac = strings.ToUpper(strings.TrimSpace(mac))
 	if mac == "" {
@@ -804,10 +851,13 @@ func GetSingleDeviceLongTermTraffic(databasePath string, mac string, granularity
 		groupCol = "stat_date"
 	}
 
-	db.Model(&DeviceTrafficStat{}).
+	q := db.Model(&DeviceTrafficStat{}).
 		Select(fmt.Sprintf("%s as period, COALESCE(SUM(up_bytes),0) as up_bytes, COALESCE(SUM(down_bytes),0) as down_bytes, COALESCE(SUM(up_bytes + down_bytes),0) as total_bytes, COALESCE(MAX(max_up_speed),0) as max_up_speed, COALESCE(MAX(max_down_speed),0) as max_down_speed", groupCol)).
-		Where("mac = ?", mac).
-		Group(groupCol).
+		Where("mac = ?", mac)
+	if routerNum >= 0 {
+		q = q.Where("router_num = ?", routerNum)
+	}
+	q.Group(groupCol).
 		Order("period asc").
 		Scan(&series)
 

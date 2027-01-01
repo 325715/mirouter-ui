@@ -5,16 +5,19 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"net/http"
 	"net/url"
-	"os"
 	"time"
 
 	"github.com/sirupsen/logrus"
 )
+
+// ErrAuthRejected 表示路由器明确拒绝了登录凭据（密码错误或未配置）
+var ErrAuthRejected = errors.New("router authentication rejected")
 
 // GetToken 每次调用使用局部变量，避免并发读写包级全局变量引发竞态
 
@@ -139,9 +142,8 @@ func GetToken(password string, key string, ip string, skipCheck bool) (string, s
 	nonce := createNonce()
 
 	if password == "" {
-		logrus.Info("Password is empty, please check configuration")
-		time.Sleep(5 * time.Second)
-		os.Exit(1)
+		logrus.Errorf("Router %s password is empty, please check configuration", ip)
+		return "", "", "", fmt.Errorf("%w: password is empty", ErrAuthRejected)
 	}
 
 	var hashedPassword string
@@ -192,12 +194,10 @@ func GetToken(password string, key string, ip string, skipCheck bool) (string, s
 		logrus.Debug("Current token: " + tok)
 		token = tok
 	} else {
-		// 🚨 100% 保留原有的 os.Exit 强制退出机制，防止密码配置错误导致被路由器拉黑封禁
-		logrus.Error("Login failed! Authentication rejected. Please check configuration.")
-		logrus.Error("Response: " + string(body))
-		logrus.Error("Exiting program in 5 seconds to prevent being banned by the router.")
-		time.Sleep(5 * time.Second)
-		os.Exit(1)
+		// 认证被路由器拒绝时返回 ErrAuthRejected，由上层按单台路由器进入长冷却期，
+		// 既避免持续错误登录被路由器拉黑，也不再调用 os.Exit(1) 误杀其他正常路由器和未刷盘的数据库
+		logrus.Errorf("Router %s login failed! Authentication rejected (code=%d). Please check configuration. Response: %s", ip, code, string(body))
+		return "", "", "", fmt.Errorf("%w (code=%d): %s", ErrAuthRejected, code, string(body))
 	}
 	return token, routername, hardware, nil
 }
