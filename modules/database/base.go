@@ -150,12 +150,6 @@ type DeviceInfo struct {
 	UpSpeed          int64  `json:"upspeed,string"`
 }
 
-type Dev struct {
-	Password string `json:"password"`
-	Key      string `json:"key"`
-	IP       string `json:"ip"`
-}
-
 // getDB 获取全局复用的 SQLite 单例连接（开启 WAL 模式 + 5000ms 锁等待 + 单连接串行化，彻底根除 database is locked）
 func getDB(databasePath string) (*gorm.DB, error) {
 	dbMu.Lock()
@@ -191,6 +185,19 @@ func getDB(databasePath string) (*gorm.DB, error) {
 	sharedDB = db
 	sharedPath = databasePath
 	return sharedDB, nil
+}
+
+// PingDatabase 检查 SQLite 数据库连接是否健康（供 /healthz 健康检查使用）
+func PingDatabase(databasePath string) error {
+	db, err := getDB(databasePath)
+	if err != nil {
+		return err
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		return err
+	}
+	return sqlDB.Ping()
 }
 
 // CloseDatabase 优雅关闭全局数据库连接并刷盘 WAL
@@ -248,6 +255,21 @@ func CheckDatabase(databasePath string) {
 	); err != nil {
 		logrus.Errorf("迁移数据库表结构失败: %v", err)
 		return
+	}
+
+	// 补充复合索引，加速滚动清理（LIMIT -1 OFFSET ?）与按年/按月/单设备聚合查询
+	compositeIndexes := []string{
+		"CREATE INDEX IF NOT EXISTS idx_rh_router_id ON router_histories (router_num, id);",
+		"CREATE INDEX IF NOT EXISTS idx_dh_mac_id ON devices_histories (mac, id);",
+		"CREATE INDEX IF NOT EXISTS idx_rts_router_year ON router_traffic_stats (router_num, stat_year);",
+		"CREATE INDEX IF NOT EXISTS idx_dts_router_month ON device_traffic_stats (router_num, stat_month);",
+		"CREATE INDEX IF NOT EXISTS idx_dts_router_year ON device_traffic_stats (router_num, stat_year);",
+		"CREATE INDEX IF NOT EXISTS idx_dts_mac_router_date ON device_traffic_stats (mac, router_num, stat_date);",
+	}
+	for _, ddl := range compositeIndexes {
+		if err := db.Exec(ddl).Error; err != nil {
+			logrus.Warnf("创建复合索引失败 (%s): %v", ddl, err)
+		}
 	}
 
 	backfillPermanentTrafficIfEmpty(db)
@@ -596,7 +618,7 @@ func recordDevicePermanentTraffic(tx *gorm.DB, routerNum int, mac, devName strin
 // StatusFetcher 用于拉取指定路由器的 /misystem/status 数据
 type StatusFetcher func(routernum int) (map[string]interface{}, error)
 
-// Savetodb 同时写入近期高频滚动表与永久增量流量归档表
+// Savetodb 并发拉取多台路由器状态后，依次写入近期高频滚动表与永久增量流量归档表
 func Savetodb(databasePath string, dev []config.Dev, tokens map[int]string, maxsaved int, fetcher ...StatusFetcher) {
 	db, err := getDB(databasePath)
 	if err != nil {
@@ -609,70 +631,112 @@ func Savetodb(databasePath string, dev []config.Dev, tokens map[int]string, maxs
 		fetchFn = fetcher[0]
 	}
 
+	type routerSample struct {
+		routerNum int
+		ip        string
+		cpuLoad   int
+		cpuTp     int
+		memUsage  int
+		upSpeed   int64
+		downSpeed int64
+		upTotal   int64
+		downTotal int64
+		deviceNum int
+		devs      []interface{}
+		valid     bool
+	}
+
 	now := time.Now()
+	samples := make([]routerSample, len(dev))
 
+	// 阶段 1：并发拉取所有路由器状态，避免单台离线/超时拖慢其他路由器的采样周期
+	var wg sync.WaitGroup
 	for i, d := range dev {
-		ip := d.IP
-		routerNum := i
-
-		var (
-			result map[string]interface{}
-			reqErr error
-		)
-		if fetchFn != nil {
-			result, reqErr = fetchFn(i)
-		} else {
-			var tok string
-			if tokens != nil {
-				tok = tokens[i]
+		wg.Add(1)
+		go func(routerNum int, item config.Dev) {
+			defer wg.Done()
+			var (
+				result map[string]interface{}
+				reqErr error
+			)
+			if fetchFn != nil {
+				result, reqErr = fetchFn(routerNum)
+			} else {
+				var tok string
+				if tokens != nil {
+					tok = tokens[routerNum]
+				}
+				result, reqErr = fetchRouterStatusHTTP(item.IP, tok)
 			}
-			result, reqErr = fetchRouterStatusHTTP(ip, tok)
-		}
-		if reqErr != nil || result == nil {
-			logrus.Warnf("历史采样跳过离线或异常路由器 #%d (%s): %v", routerNum, ip, reqErr)
-			continue
-		}
+			if reqErr != nil || result == nil {
+				logrus.Warnf("历史采样跳过离线或异常路由器 #%d (%s): %v", routerNum, item.IP, reqErr)
+				return
+			}
 
-		cpuLoad, cpuTp, memUsage, upSpeed, downSpeed, upTotal, downTotal, deviceNum, devs, ok := parseRouterStats(result)
-		if !ok {
-			logrus.Warnf("路由器 #%d (%s) 返回的状态结构不完整，跳过本次采样入库", routerNum, ip)
+			cpuLoad, cpuTp, memUsage, upSpeed, downSpeed, upTotal, downTotal, deviceNum, devs, ok := parseRouterStats(result)
+			if !ok {
+				logrus.Warnf("路由器 #%d (%s) 返回的状态结构不完整，跳过本次采样入库", routerNum, item.IP)
+				return
+			}
+
+			samples[routerNum] = routerSample{
+				routerNum: routerNum,
+				ip:        item.IP,
+				cpuLoad:   cpuLoad,
+				cpuTp:     cpuTp,
+				memUsage:  memUsage,
+				upSpeed:   upSpeed,
+				downSpeed: downSpeed,
+				upTotal:   upTotal,
+				downTotal: downTotal,
+				deviceNum: deviceNum,
+				devs:      devs,
+				valid:     true,
+			}
+		}(i, d)
+	}
+	wg.Wait()
+
+	// 阶段 2：按路由器串行提交 SQLite 事务（配合单连接 WAL，无锁竞争）
+	for _, s := range samples {
+		if !s.valid {
 			continue
 		}
+		routerNum := s.routerNum
+		ip := s.ip
 
 		txErr := db.Transaction(func(tx *gorm.DB) error {
 			// 1. 写入永久路由器流量账本（永不随 maxsaved 删除）
-			if err := recordRouterPermanentTraffic(tx, routerNum, ip, now, upSpeed, downSpeed, upTotal, downTotal); err != nil {
+			if err := recordRouterPermanentTraffic(tx, routerNum, ip, now, s.upSpeed, s.downSpeed, s.upTotal, s.downTotal); err != nil {
 				return err
 			}
 
-			// 2. 写入近期细粒度滚动采样表
-			var count int64
-			if err := tx.Model(&RouterHistory{}).Where("router_num = ?", routerNum).Count(&count).Error; err != nil {
-				return fmt.Errorf("count router_histories failed: %w", err)
-			}
-			if maxsaved > 0 && count >= int64(maxsaved) {
-				if err := tx.Exec("DELETE FROM router_histories WHERE router_num = ? AND id IN (SELECT id FROM router_histories WHERE router_num = ? ORDER BY id ASC LIMIT ?);",
-					routerNum, routerNum, count-int64(maxsaved)+1).Error; err != nil {
-					return fmt.Errorf("prune router_histories failed: %w", err)
-				}
-			}
+			// 2. 写入近期细粒度滚动采样表，并使用单条索引 SQL 裁剪超限旧记录（无需 COUNT(*)）
 			if err := tx.Create(&RouterHistory{
 				Ip:        ip,
 				RouterNum: routerNum,
-				Cpu:       cpuLoad,
-				Cpu_tp:    cpuTp,
-				Mem:       memUsage,
-				UpSpeed:   upSpeed,
-				DownSpeed: downSpeed,
-				UpTotal:   upTotal,
-				DownTotal: downTotal,
-				DeviceNum: deviceNum,
+				Cpu:       s.cpuLoad,
+				Cpu_tp:    s.cpuTp,
+				Mem:       s.memUsage,
+				UpSpeed:   s.upSpeed,
+				DownSpeed: s.downSpeed,
+				UpTotal:   s.upTotal,
+				DownTotal: s.downTotal,
+				DeviceNum: s.deviceNum,
 			}).Error; err != nil {
 				return fmt.Errorf("insert router_histories failed: %w", err)
 			}
+			if maxsaved > 0 {
+				if err := tx.Exec(
+					"DELETE FROM router_histories WHERE router_num = ? AND id IN (SELECT id FROM router_histories WHERE router_num = ? ORDER BY id DESC LIMIT -1 OFFSET ?);",
+					routerNum, routerNum, maxsaved,
+				).Error; err != nil {
+					return fmt.Errorf("prune router_histories failed: %w", err)
+				}
+			}
 
 			// 3. 遍历在线终端写入永久设备账本 + 近期滚动表
-			for _, devItem := range devs {
+			for _, devItem := range s.devs {
 				devMap, isMap := devItem.(map[string]interface{})
 				if !isMap || devMap == nil {
 					continue
@@ -708,12 +772,11 @@ func Savetodb(databasePath string, dev []config.Dev, tokens map[int]string, maxs
 				}).Error; err != nil {
 					return fmt.Errorf("insert devices_histories failed: %w", err)
 				}
-				if err := tx.Model(&DevicesHistory{}).Where("mac = ?", info.Mac).Count(&count).Error; err != nil {
-					return fmt.Errorf("count devices_histories failed: %w", err)
-				}
-				if maxsaved > 0 && count >= int64(maxsaved) {
-					if err := tx.Exec("DELETE FROM devices_histories WHERE mac = ? AND id IN (SELECT id FROM devices_histories WHERE mac = ? ORDER BY id ASC LIMIT ?);",
-						info.Mac, info.Mac, count-int64(maxsaved)+1).Error; err != nil {
+				if maxsaved > 0 {
+					if err := tx.Exec(
+						"DELETE FROM devices_histories WHERE mac = ? AND id IN (SELECT id FROM devices_histories WHERE mac = ? ORDER BY id DESC LIMIT -1 OFFSET ?);",
+						info.Mac, info.Mac, maxsaved,
+					).Error; err != nil {
 						return fmt.Errorf("prune devices_histories failed: %w", err)
 					}
 				}
@@ -879,7 +942,7 @@ func computeStartDate(now time.Time, rangeKey string) string {
 	}
 }
 
-func GetRouterHistory(databasePath string, routernum int, fixupfloat bool) []RouterHistory {
+func GetRouterHistory(databasePath string, routernum int) []RouterHistory {
 	history := []RouterHistory{}
 	db, err := getDB(databasePath)
 	if err != nil {
@@ -891,7 +954,7 @@ func GetRouterHistory(databasePath string, routernum int, fixupfloat bool) []Rou
 	return history
 }
 
-func GetDeviceHistory(databasePath string, deviceMac string, fixupfloat bool) []DevicesHistory {
+func GetDeviceHistory(databasePath string, deviceMac string) []DevicesHistory {
 	history := []DevicesHistory{}
 	db, err := getDB(databasePath)
 	if err != nil {

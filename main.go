@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	_ "flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,7 +15,6 @@ import (
 	login "github.com/Mirouterui/mirouter-ui/modules/login"
 	"github.com/Mirouterui/mirouter-ui/modules/tp"
 
-	// _ "net/http/pprof"
 	"os"
 	"os/signal"
 	"strconv"
@@ -67,6 +65,7 @@ var (
 	authBackoffUntil  map[int]time.Time
 	manualRefreshMu   sync.Mutex
 	lastManualRefresh time.Time
+	processStartTime  = time.Now()
 	routerHTTPClient  = &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
@@ -76,15 +75,6 @@ var (
 		},
 	}
 )
-
-type Config struct {
-	Dev          []config.Dev `json:"dev"`
-	Debug        bool         `json:"debug"`
-	Port         int          `json:"port"`
-	Tiny         bool         `json:"tiny"`
-	Databasepath string       `json:"databasepath"`
-	Address      string       `json:"address"`
-}
 
 func init() {
 	// 加载配置
@@ -114,9 +104,6 @@ func init() {
 	authBackoffUntil = make(map[int]time.Time)
 	address = cfg.Address
 	skipCheck = cfg.SkipCheck
-	// go func() {
-	// 	logrus.Println(http.ListenAndServe(":6060", nil))
-	// }()
 }
 func GetCpuPercent() float64 {
 	percent, err := cpu.Percent(time.Second, false)
@@ -276,16 +263,26 @@ func refreshSingleToken(index int, d config.Dev) error {
 }
 
 func gettoken(dev []config.Dev) error {
-	var firstErr error
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
 	for i, d := range dev {
-		if err := refreshSingleToken(i, d); err != nil {
-			logrus.Warnf("获取路由器 %s 登录令牌失败（等待断网重连中）: %v", d.IP, err)
-			if firstErr == nil {
-				firstErr = err
+		wg.Add(1)
+		go func(idx int, item config.Dev) {
+			defer wg.Done()
+			if err := refreshSingleToken(idx, item); err != nil {
+				logrus.Warnf("获取路由器 #%d (%s) 登录令牌失败（等待断网重连中）: %v", idx, item.IP, err)
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
 			}
-			continue
-		}
+		}(i, d)
 	}
+	wg.Wait()
 	return firstErr
 }
 
@@ -413,7 +410,6 @@ func handleRouterAPI(routernum int, apipath string) (map[string]interface{}, err
 }
 
 func main() {
-	// starttime := int(time.Now().Unix())
 	logrus.Info("Current backend version: " + Version)
 
 	if !debug {
@@ -534,66 +530,74 @@ func main() {
 		c.JSON(http.StatusNotImplemented, gin.H{"msg": "This device is not supported"})
 	})
 
-	// r.GET("/api/v1/data", func(c *gin.Context) {
-	// 	chart := c.Query("chart")
-	// 	dimensions := c.Query("dimensions")
+	r.GET("/healthz", func(c *gin.Context) {
+		dbErr := database.PingDatabase(databasepath)
+		dbOK := dbErr == nil
 
-	// 	ip := dev[netdata_routernum].IP
-	// 	token := tokens[netdata_routernum]
-	// 	cpuLoad, memAvailable, _, _, upSpeed, downSpeed, temperature, deviceOnline, _, _ := netdata.ProcessData(ip, token)
+		type routerHealth struct {
+			Index              int    `json:"index"`
+			IP                 string `json:"ip"`
+			Name               string `json:"name"`
+			Hardware           string `json:"hardware"`
+			Online             bool   `json:"online"`
+			AuthBackoffSeconds int64  `json:"auth_backoff_seconds"`
+		}
 
-	// 	switch chart {
-	// 	case "system.cpu":
-	// 		if onrouters[netdata_routernum] {
-	// 			cpuLoad = int(GetCpuPercent() * 100)
-	// 		}
-	// 		data := netdata.GenerateArray("system.cpu", cpuLoad, starttime, "system.cpu", "system.cpu")
-	// 		c.JSON(http.StatusOK, data)
-	// 		return
-	// 	case "mem.available":
-	// 		data := netdata.GenerateArray("mem.available", memAvailable, starttime, "avail", "MemAvailable")
-	// 		c.JSON(http.StatusOK, data)
-	// 		return
-	// 	case "device.online":
-	// 		data := netdata.GenerateArray("device.online", deviceOnline, starttime, "online", "online")
-	// 		c.JSON(http.StatusOK, data)
-	// 		return
-	// 	case "net.eth0":
-	// 		if dimensions == "received" {
-	// 			data := netdata.GenerateArray("net.eth0", downSpeed, starttime, "received", "received")
-	// 			c.JSON(http.StatusOK, data)
-	// 			return
-	// 		}
-	// 		if dimensions == "sent" {
-	// 			data := netdata.GenerateArray("net.eth0", -upSpeed, starttime, "sent", "sent")
-	// 			c.JSON(http.StatusOK, data)
-	// 			return
-	// 		}
-	// 		c.String(http.StatusOK, "缺失参数")
-	// 		return
-	// 	case "sensors.temp_thermal_zone0_thermal_thermal_zone0":
-	// 		data := netdata.GenerateArray("sensors.temp_thermal_zone0_thermal_thermal_zone0", temperature, starttime, "temperature", "temperature")
-	// 		c.JSON(http.StatusOK, data)
-	// 		return
-	// 	default:
-	// 		c.JSON(http.StatusOK, map[string]interface{}{
-	// 			"code": 1102,
-	// 			"msg":  "该图表数据不支持",
-	// 		})
-	// 		return
-	// 	}
-	// })
+		now := time.Now()
+		routers := make([]routerHealth, 0, len(dev))
+		onlineCount := 0
+
+		for i, d := range dev {
+			online := getRouterToken(i) != ""
+			if online {
+				onlineCount++
+			}
+			var backoffSec int64
+			lastReconnectMu.Lock()
+			if until := authBackoffUntil[i]; now.Before(until) {
+				backoffSec = int64(until.Sub(now).Seconds())
+			}
+			lastReconnectMu.Unlock()
+
+			routers = append(routers, routerHealth{
+				Index:              i,
+				IP:                 d.IP,
+				Name:               getRouterName(i),
+				Hardware:           getRouterHardware(i),
+				Online:             online,
+				AuthBackoffSeconds: backoffSec,
+			})
+		}
+
+		status := "ok"
+		httpCode := http.StatusOK
+		if !dbOK {
+			status = "error"
+			httpCode = http.StatusServiceUnavailable
+		} else if len(dev) > 0 && onlineCount == 0 {
+			status = "degraded"
+		}
+
+		resp := gin.H{
+			"status":         status,
+			"version":        Version,
+			"uptime_seconds": int64(time.Since(processStartTime).Seconds()),
+			"db_ok":          dbOK,
+			"routers_online": onlineCount,
+			"routers_total":  len(dev),
+			"routers":        routers,
+		}
+		if dbErr != nil {
+			resp["db_error"] = dbErr.Error()
+		}
+		c.JSON(httpCode, resp)
+	})
 
 	r.GET("/systemapi/getconfig", getconfig)
 
 	r.GET("/systemapi/getrouterhistory", func(c *gin.Context) {
 		routernum, err := strconv.Atoi(c.Query("routernum"))
-		fixupfloat := c.Query("fixupfloat")
-		if fixupfloat == "" {
-			fixupfloat = "false"
-		}
-		fixupfloat_bool, err1 := strconv.ParseBool(fixupfloat)
-		if err != nil || err1 != nil || !isValidRouterNum(routernum) {
+		if err != nil || !isValidRouterNum(routernum) {
 			c.JSON(http.StatusBadRequest, gin.H{"msg": "Parameter error"})
 			return
 		}
@@ -601,20 +605,14 @@ func main() {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"msg": "History data is not enabled"})
 			return
 		}
-		history := database.GetRouterHistory(databasepath, routernum, fixupfloat_bool)
+		history := database.GetRouterHistory(databasepath, routernum)
 
 		c.JSON(http.StatusOK, gin.H{"history": history})
 	})
 
 	r.GET("/systemapi/getdevicehistory", func(c *gin.Context) {
 		deviceMac := c.Query("devicemac")
-		fixupfloat := c.Query("fixupfloat")
-		if fixupfloat == "" {
-			fixupfloat = "false"
-		}
-		fixupfloat_bool, err := strconv.ParseBool(fixupfloat)
-
-		if deviceMac == "" || len(deviceMac) != 17 || err != nil {
+		if deviceMac == "" || len(deviceMac) != 17 {
 			c.JSON(http.StatusBadRequest, gin.H{"msg": "Parameter error"})
 			return
 		}
@@ -622,7 +620,7 @@ func main() {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"msg": "History data is not enabled"})
 			return
 		}
-		history := database.GetDeviceHistory(databasepath, deviceMac, fixupfloat_bool)
+		history := database.GetDeviceHistory(databasepath, deviceMac)
 
 		c.JSON(http.StatusOK, gin.H{"history": history})
 	})
